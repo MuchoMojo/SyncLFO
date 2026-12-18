@@ -1,0 +1,479 @@
+<!DOCTYPE html>
+<html lang="it">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SyncLFO – editor scale e aggiornamento firmware</title>
+<style>
+  :root {
+    --bg: #f6f5f1; --card: #ffffff; --ink: #1d1d1b; --muted: #6b6a66; --line: #dedcd5;
+    --accent: #2f6f5e; --accent-ink: #ffffff; --warn: #a1452b; --ok: #2f6f5e;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #171716; --card: #222220; --ink: #ecebe6; --muted: #9b9a94; --line: #393834;
+            --accent: #6cb8a2; --accent-ink: #10201b; --warn: #e48a6d; --ok: #6cb8a2; }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 16px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; background: var(--bg); color: var(--ink); }
+  main { max-width: 860px; margin: 0 auto; padding: 32px 20px 64px; }
+  h1 { font-size: 1.6rem; margin: 0 0 4px; }
+  h2 { font-size: 1.1rem; margin: 0 0 12px; }
+  p.lead { color: var(--muted); margin: 0 0 24px; }
+  section { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 20px; margin-bottom: 16px; }
+  .row { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; }
+  label { font-size: .9rem; color: var(--muted); }
+  select, button, input[type=number] {
+    font: inherit; padding: 8px 12px; border-radius: 8px; border: 1px solid var(--line);
+    background: var(--card); color: var(--ink);
+  }
+  button { cursor: pointer; }
+  button.primary { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); font-weight: 600; }
+  button:disabled { opacity: .45; cursor: not-allowed; }
+  .slots { display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); gap: 8px; margin-bottom: 16px; }
+  .slot { display: flex; gap: 8px; align-items: center; padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; cursor: pointer; }
+  .slot.sel { border-color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent); }
+  .slot .n { font-weight: 600; min-width: 1.4em; }
+  .slot .name { flex: 1; font-size: .92rem; }
+  .slot .notes { font-size: .78rem; color: var(--muted); font-variant-numeric: tabular-nums; }
+  .slot input[type=radio] { accent-color: var(--accent); }
+  .keys { display: grid; grid-template-columns: repeat(12, 1fr); gap: 4px; margin: 12px 0; }
+  .key { padding: 12px 0 8px; border-radius: 6px; border: 1px solid var(--line); text-align: center; font-size: .8rem; cursor: pointer; user-select: none; }
+  .key .iv { display: block; font-size: .7rem; color: var(--muted); }
+  .key.on { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); }
+  .key.on .iv { color: var(--accent-ink); opacity: .8; }
+  .key.root { cursor: not-allowed; }
+  #log { font: 13px/1.45 ui-monospace, Menlo, Consolas, monospace; background: var(--bg); border: 1px solid var(--line);
+         border-radius: 8px; padding: 10px; height: 160px; overflow: auto; white-space: pre-wrap; margin-top: 12px; }
+  progress { width: 100%; height: 10px; margin-top: 12px; accent-color: var(--accent); }
+  .hint { font-size: .85rem; color: var(--muted); margin-top: 8px; }
+  .warn { color: var(--warn); }
+  .ok { color: var(--ok); }
+  code { font-size: .9em; }
+</style>
+</head>
+<body>
+<main>
+  <h1>SyncLFO</h1>
+  <p class="lead">Editor delle scale del modo MELODY e aggiornamento del firmware via USB, direttamente dal browser.</p>
+
+  <section>
+    <h2>1 · Firmware</h2>
+    <div class="row">
+      <label for="board">Scheda</label>
+      <select id="board">
+        <option value="nano">Arduino Nano (bootloader nuovo, 115200)</option>
+        <option value="nanoOldBootloader">Arduino Nano (old bootloader, 57600)</option>
+        <option value="lgt8f328p">LGT8F328P nano (57600)</option>
+      </select>
+      <button class="primary" id="loadLatest">Scarica l'ultimo firmware</button>
+      <label class="row" style="gap:6px"><input type="file" id="hexFile" accept=".hex" hidden>
+        <button id="pickHex" type="button">…oppure apri un file .hex</button></label>
+    </div>
+    <div class="hint" id="fwInfo">Nessun firmware caricato.</div>
+  </section>
+
+  <section>
+    <h2>2 · Scale</h2>
+    <p class="hint" style="margin-top:0">Il firmware contiene 9 slot di scala. Il pallino sceglie la scala che il modo MELODY usa; clicca uno slot per modificarne le note.</p>
+    <div class="slots" id="slots"></div>
+    <div class="row">
+      <strong id="editTitle">Slot</strong>
+      <select id="preset"><option value="">Carica un preset nello slot…</option></select>
+    </div>
+    <div class="keys" id="keys"></div>
+    <div class="row">
+      <label for="octaves">Estensione con AMP tutto a destra</label>
+      <select id="octaves"></select>
+      <span class="hint" style="margin:0">ottave</span>
+    </div>
+    <div class="row" style="margin-top:16px">
+      <button id="resetAll">Ripristina le scale di fabbrica</button>
+      <button id="downloadHex" disabled>Scarica .hex modificato</button>
+    </div>
+  </section>
+
+  <section>
+    <h2>3 · Carica sul modulo</h2>
+    <div class="row">
+      <button class="primary" id="flash" disabled>Collega e aggiorna</button>
+      <span class="hint" style="margin:0" id="serialHint"></span>
+    </div>
+    <p class="hint">Per sicurezza scollega il modulo dall'alimentazione eurorack prima di collegare il Nano via USB. Serve Chrome o Edge su computer: Web Serial non esiste su Firefox, Safari e sui telefoni.</p>
+    <progress id="prog" value="0" max="1" hidden></progress>
+    <div id="log"></div>
+  </section>
+</main>
+
+<script>
+"use strict";
+// ---------------------------------------------------------------- constants
+const MAGIC = "SYNCLFO-SCL1";      // must match MelodyCfg.magic in SyncLFO.ino
+const SLOTS = 9;
+const NOTE_NAMES = ["C", "C♯", "D", "D♯", "E", "F", "F♯", "G", "G♯", "A", "A♯", "B"];
+const IV_NAMES = ["1", "♭2", "2", "♭3", "3", "4", "♭5", "5", "♭6", "6", "♭7", "7"];
+const FACTORY = [
+  ["Pentatonica minore", [0, 3, 5, 7, 10]],
+  ["Pentatonica maggiore", [0, 2, 4, 7, 9]],
+  ["Maggiore", [0, 2, 4, 5, 7, 9, 11]],
+  ["Minore naturale", [0, 2, 3, 5, 7, 8, 10]],
+  ["Dorica", [0, 2, 3, 5, 7, 9, 10]],
+  ["Blues", [0, 3, 5, 6, 7, 10]],
+  ["Esatonale", [0, 2, 4, 6, 8, 10]],
+  ["Cromatica", [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]],
+  ["Ottave + quinte", [0, 7]],
+];
+const PRESETS = FACTORY.concat([
+  ["Frigia", [0, 1, 3, 5, 7, 8, 10]],
+  ["Lidia", [0, 2, 4, 6, 7, 9, 11]],
+  ["Misolidia", [0, 2, 4, 5, 7, 9, 10]],
+  ["Locria", [0, 1, 3, 5, 6, 8, 10]],
+  ["Minore armonica", [0, 2, 3, 5, 7, 8, 11]],
+  ["Minore melodica", [0, 2, 3, 5, 7, 9, 11]],
+  ["Frigia dominante", [0, 1, 4, 5, 7, 8, 10]],
+  ["Hirajoshi", [0, 2, 3, 7, 8]],
+  ["In sen", [0, 1, 5, 7, 10]],
+  ["Triade maggiore", [0, 4, 7]],
+  ["Triade minore", [0, 3, 7]],
+  ["Settima di dominante", [0, 4, 7, 10]],
+  ["Solo tonica", [0]],
+]);
+const BAUD = { nano: 115200, nanoOldBootloader: 57600, lgt8f328p: 57600 };
+
+// ---------------------------------------------------------------- state
+let fw = null;          // { mem: Uint8Array(32768), used: [[addr,len],...], top, cfgAt, name }
+let cfg = defaultCfg(); // { scale, octaves, slots: [[semitones...] x9], names: [...] }
+let editing = 0;
+
+function defaultCfg() {
+  return { scale: 0, octaves: 2, slots: FACTORY.map(f => f[1].slice()), names: FACTORY.map(f => f[0]) };
+}
+
+// ---------------------------------------------------------------- UI helpers
+const $ = id => document.getElementById(id);
+function log(msg, cls) {
+  const line = document.createElement("div");
+  line.textContent = msg;
+  if (cls) line.className = cls;
+  $("log").appendChild(line);
+  $("log").scrollTop = $("log").scrollHeight;
+}
+
+function guessName(notes) {
+  const hit = PRESETS.find(p => p[1].join() === notes.join());
+  return hit ? hit[0] : "Personalizzata";
+}
+
+function render() {
+  const slots = $("slots");
+  slots.innerHTML = "";
+  cfg.slots.forEach((notes, i) => {
+    const el = document.createElement("div");
+    el.className = "slot" + (i === editing ? " sel" : "");
+    el.innerHTML = `<input type="radio" name="active" title="Scala attiva" ${i === cfg.scale ? "checked" : ""}>
+      <span class="n">${i + 1}</span>
+      <span class="name"></span>
+      <span class="notes"></span>`;
+    el.querySelector(".name").textContent = cfg.names[i] + (i === cfg.scale ? " · attiva" : "");
+    el.querySelector(".notes").textContent = notes.length + " note";
+    el.querySelector("input").addEventListener("click", ev => { ev.stopPropagation(); cfg.scale = i; changed(); });
+    el.addEventListener("click", () => { editing = i; render(); });
+    slots.appendChild(el);
+  });
+  $("editTitle").textContent = `Slot ${editing + 1}: ${cfg.names[editing]}`;
+  const keys = $("keys");
+  keys.innerHTML = "";
+  for (let s = 0; s < 12; s++) {
+    const on = cfg.slots[editing].includes(s);
+    const k = document.createElement("div");
+    k.className = "key" + (on ? " on" : "") + (s === 0 ? " root" : "");
+    k.innerHTML = `${NOTE_NAMES[s]}<span class="iv">${IV_NAMES[s]}</span>`;
+    k.title = s === 0 ? "La tonica c'è sempre" : `${s} semitoni sopra la tonica`;
+    if (s !== 0) k.addEventListener("click", () => toggle(s));
+    keys.appendChild(k);
+  }
+  $("octaves").value = cfg.octaves;
+  $("downloadHex").disabled = !fw;
+  $("flash").disabled = !fw || !("serial" in navigator);
+}
+
+function toggle(s) {
+  const n = cfg.slots[editing];
+  const i = n.indexOf(s);
+  if (i >= 0) n.splice(i, 1); else n.push(s);
+  n.sort((a, b) => a - b);
+  cfg.names[editing] = guessName(n);
+  changed();
+}
+
+function changed() {
+  localStorage.setItem("synclfo-cfg", JSON.stringify(cfg));
+  render();
+}
+
+// ---------------------------------------------------------------- Intel HEX
+function parseHex(text) {
+  const mem = new Uint8Array(32768).fill(0xff);
+  const used = [];
+  let base = 0, top = 0;
+  for (const raw of text.split(/\r?\n/)) {
+    const line = raw.trim();
+    if (!line) continue;
+    if (line[0] !== ":") throw new Error("riga non valida nel .hex");
+    const b = line.slice(1).match(/../g).map(h => parseInt(h, 16));
+    const sum = b.reduce((a, v) => a + v, 0) & 0xff;
+    if (sum !== 0) throw new Error("checksum errato nel .hex");
+    const [len, hi, lo, type] = b;
+    const data = b.slice(4, 4 + len);
+    if (type === 0) {
+      const addr = base + (hi << 8 | lo);
+      if (addr + len > mem.length) throw new Error("il .hex è più grande della flash");
+      mem.set(data, addr);
+      used.push([addr, len]);
+      top = Math.max(top, addr + len);
+    } else if (type === 1) break;
+    else if (type === 2) base = (data[0] << 8 | data[1]) << 4;
+    else if (type === 4) base = (data[0] << 8 | data[1]) << 16;
+  }
+  return { mem, used, top };
+}
+
+function buildHex(mem, used) {
+  const hx = n => n.toString(16).toUpperCase().padStart(2, "0");
+  let out = "";
+  for (const [addr, len] of used) {
+    const rec = [len, addr >> 8 & 0xff, addr & 0xff, 0, ...mem.slice(addr, addr + len)];
+    const sum = (0x100 - (rec.reduce((a, v) => a + v, 0) & 0xff)) & 0xff;
+    out += ":" + rec.map(hx).join("") + hx(sum) + "\n";
+  }
+  return out + ":00000001FF\n";
+}
+
+function findMagic(mem, top) {
+  const m = [...MAGIC].map(c => c.charCodeAt(0));
+  outer: for (let i = 0; i + m.length <= top; i++) {
+    for (let j = 0; j < m.length; j++) if (mem[i + j] !== m[j]) continue outer;
+    return i;
+  }
+  return -1;
+}
+
+// layout after the marker: scale, octaves, len[9], steps[9][12]
+function readCfg(mem, at) {
+  const p = at + MAGIC.length;
+  const c = { scale: mem[p], octaves: mem[p + 1], slots: [], names: [] };
+  for (let i = 0; i < SLOTS; i++) {
+    const len = mem[p + 2 + i];
+    const notes = [...mem.slice(p + 11 + i * 12, p + 11 + i * 12 + len)];
+    c.slots.push(notes);
+    c.names.push(guessName(notes));
+  }
+  return c;
+}
+
+function writeCfg(mem, at, c) {
+  const p = at + MAGIC.length;
+  mem[p] = c.scale;
+  mem[p + 1] = c.octaves;
+  c.slots.forEach((notes, i) => {
+    mem[p + 2 + i] = notes.length;
+    for (let k = 0; k < 12; k++) mem[p + 11 + i * 12 + k] = k < notes.length ? notes[k] : 0;
+  });
+}
+
+function patchedMem() {
+  const mem = fw.mem.slice();
+  writeCfg(mem, fw.cfgAt, cfg);
+  return mem;
+}
+
+function loadFirmware(text, name) {
+  const h = parseHex(text);
+  const at = findMagic(h.mem, h.top);
+  if (at < 0) throw new Error("questo .hex non contiene il blocco scale (serve un firmware SyncLFO con scale modificabili)");
+  fw = { ...h, cfgAt: at, name };
+  const inFw = readCfg(h.mem, at);
+  const saved = localStorage.getItem("synclfo-cfg");
+  if (saved) {
+    cfg = JSON.parse(saved);
+    $("fwInfo").innerHTML = "";
+    $("fwInfo").append(`Caricato ${name} (${h.top} byte). Uso le scale che avevi modificato in questa pagina. `);
+    const b = document.createElement("button");
+    b.textContent = "Usa invece quelle del firmware";
+    b.onclick = () => { cfg = inFw; changed(); };
+    $("fwInfo").append(b);
+  } else {
+    cfg = inFw;
+    $("fwInfo").textContent = `Caricato ${name} (${h.top} byte).`;
+  }
+  render();
+}
+
+// ---------------------------------------------------------------- STK500v1 over Web Serial (optiboot)
+const STK = { OK: 0x10, INSYNC: 0x14, EOP: 0x20, GET_SYNC: 0x30, SET_DEVICE: 0x42, SET_DEVICE_EXT: 0x45,
+              ENTER_PROGMODE: 0x50, LEAVE_PROGMODE: 0x51, LOAD_ADDRESS: 0x55, PROG_PAGE: 0x64, READ_PAGE: 0x74,
+              READ_SIGN: 0x75 };
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+class Stk500 {
+  constructor(port) { this.port = port; this.buf = []; this.waiters = []; }
+  async open(baud) {
+    await this.port.open({ baudRate: baud });
+    this.writer = this.port.writable.getWriter();
+    this.reader = this.port.readable.getReader();
+    this.reading = (async () => {
+      try {
+        for (;;) {
+          const { value, done } = await this.reader.read();
+          if (done) break;
+          this.buf.push(...value);
+          this.waiters.forEach(w => w());
+        }
+      } catch (e) { /* port closed */ }
+    })();
+  }
+  async close() {
+    try { await this.reader.cancel(); } catch (e) {}
+    try { this.reader.releaseLock(); } catch (e) {}
+    try { this.writer.releaseLock(); } catch (e) {}
+    try { await this.port.close(); } catch (e) {}
+  }
+  async reset() {
+    // DTR low -> high pulls RESET through the Nano's 100 nF cap, like avrdude does
+    await this.port.setSignals({ dataTerminalReady: false, requestToSend: false });
+    await sleep(250);
+    await this.port.setSignals({ dataTerminalReady: true, requestToSend: true });
+    await sleep(50);
+    this.buf = [];
+  }
+  async read(n, ms) {
+    const until = Date.now() + ms;
+    while (this.buf.length < n) {
+      const left = until - Date.now();
+      if (left <= 0) throw new Error("nessuna risposta dal bootloader");
+      await new Promise(r => { const t = setTimeout(r, left); this.waiters.push(() => { clearTimeout(t); r(); }); });
+      this.waiters = [];
+    }
+    return this.buf.splice(0, n);
+  }
+  async cmd(bytes, replyLen = 0, ms = 500) {
+    await this.writer.write(new Uint8Array([...bytes, STK.EOP]));
+    const r = await this.read(replyLen + 2, ms);
+    if (r[0] !== STK.INSYNC || r[r.length - 1] !== STK.OK) throw new Error("risposta inattesa: " + r.map(x => x.toString(16)).join(" "));
+    return r.slice(1, -1);
+  }
+  async sync() {
+    for (let i = 0; i < 10; i++) {
+      this.buf = [];
+      await this.writer.write(new Uint8Array([STK.GET_SYNC, STK.EOP]));
+      try {
+        const r = await this.read(2, 200);
+        if (r[0] === STK.INSYNC && r[1] === STK.OK) { this.buf = []; return; }
+      } catch (e) {}
+    }
+    throw new Error("il bootloader non risponde (scheda o velocità sbagliata?)");
+  }
+}
+
+async function flash() {
+  if (!fw) return;
+  const board = $("board").value;
+  const mem = patchedMem();
+  const PAGE = 128;
+  const size = Math.ceil(fw.top / PAGE) * PAGE;
+  let port;
+  try {
+    port = await navigator.serial.requestPort();
+  } catch (e) { log("Nessuna porta scelta."); return; }
+  const stk = new Stk500(port);
+  $("flash").disabled = true;
+  $("prog").hidden = false; $("prog").value = 0;
+  try {
+    log(`Apro la porta a ${BAUD[board]} baud…`);
+    await stk.open(BAUD[board]);
+    await stk.reset();
+    await stk.sync();
+    log("Bootloader trovato.");
+    // the parameters avrdude sends for an ATmega328P (optiboot reads and ignores them)
+    await stk.cmd([STK.SET_DEVICE, 0x86, 0x00, 0x00, 0x01, 0x01, 0x01, 0x01, 0x03, 0xff, 0xff, 0xff, 0xff,
+                   0x00, 0x80, 0x04, 0x00, 0x00, 0x00, 0x80, 0x00]);
+    await stk.cmd([STK.SET_DEVICE_EXT, 0x05, 0x04, 0xd7, 0xc2, 0x00]);
+    await stk.cmd([STK.ENTER_PROGMODE]);
+    const sig = await stk.cmd([STK.READ_SIGN], 3);
+    log("Firma del chip: " + sig.map(x => x.toString(16).padStart(2, "0")).join(" "));
+    const total = size / PAGE * 2;
+    let done = 0;
+    for (let a = 0; a < size; a += PAGE) {
+      const w = a >> 1;
+      await stk.cmd([STK.LOAD_ADDRESS, w & 0xff, w >> 8]);
+      await stk.cmd([STK.PROG_PAGE, 0x00, PAGE, 0x46, ...mem.slice(a, a + PAGE)], 0, 1000);
+      $("prog").value = ++done / total;
+    }
+    log(`Scritti ${size} byte, ora verifico…`);
+    for (let a = 0; a < size; a += PAGE) {
+      const w = a >> 1;
+      await stk.cmd([STK.LOAD_ADDRESS, w & 0xff, w >> 8]);
+      const got = await stk.cmd([STK.READ_PAGE, 0x00, PAGE, 0x46], PAGE, 1000);
+      for (let i = 0; i < PAGE; i++) {
+        if (got[i] !== mem[a + i]) throw new Error(`verifica fallita all'indirizzo 0x${(a + i).toString(16)}`);
+      }
+      $("prog").value = ++done / total;
+    }
+    await stk.cmd([STK.LEAVE_PROGMODE]);
+    log("Fatto: firmware aggiornato e verificato. Il modulo riparte da solo.", "ok");
+  } catch (e) {
+    log("Errore: " + e.message, "warn");
+    if (/bootloader/.test(e.message)) log("Prova l'altra voce Nano nel menu Scheda: i cloni hanno spesso l'old bootloader.");
+  } finally {
+    await stk.close();
+    $("flash").disabled = false;
+  }
+}
+
+// ---------------------------------------------------------------- wiring
+for (let o = 1; o <= 8; o++) $("octaves").add(new Option(String(o), String(o)));
+PRESETS.forEach((p, i) => $("preset").add(new Option(p[0], String(i))));
+$("octaves").onchange = e => { cfg.octaves = +e.target.value; changed(); };
+$("preset").onchange = e => {
+  if (e.target.value === "") return;
+  const p = PRESETS[+e.target.value];
+  cfg.slots[editing] = p[1].slice();
+  cfg.names[editing] = p[0];
+  e.target.value = "";
+  changed();
+};
+$("resetAll").onclick = () => { const s = cfg.scale; cfg = defaultCfg(); cfg.scale = s; changed(); };
+$("loadLatest").onclick = async () => {
+  const name = `SyncLFO.${$("board").value}.hex`;
+  try {
+    const r = await fetch(`firmware/${name}`, { cache: "no-store" });
+    if (!r.ok) throw new Error(`${r.status} ${r.statusText}`);
+    loadFirmware(await r.text(), name);
+    const v = await fetch("firmware/version.txt", { cache: "no-store" }).then(r => r.ok ? r.text() : "").catch(() => "");
+    if (v) $("fwInfo").append(" Versione: " + v.trim() + ".");
+  } catch (e) { $("fwInfo").textContent = `Non riesco a scaricare ${name}: ${e.message}`; }
+};
+$("pickHex").onclick = () => $("hexFile").click();
+$("hexFile").onchange = async e => {
+  const f = e.target.files[0];
+  if (!f) return;
+  try { loadFirmware(await f.text(), f.name); } catch (err) { $("fwInfo").textContent = "Errore: " + err.message; }
+  e.target.value = "";
+};
+$("downloadHex").onclick = () => {
+  const blob = new Blob([buildHex(patchedMem(), fw.used)], { type: "text/plain" });
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = fw.name.replace(/\.hex$/i, "") + ".scale.hex";
+  a.click();
+  URL.revokeObjectURL(a.href);
+};
+$("flash").onclick = flash;
+if (!("serial" in navigator)) {
+  $("serialHint").innerHTML = '<span class="warn">Questo browser non supporta Web Serial: usa Chrome o Edge su computer, oppure scarica il .hex e caricalo con avrdude.</span>';
+}
+const saved = localStorage.getItem("synclfo-cfg");
+if (saved) try { cfg = JSON.parse(saved); } catch (e) {}
+render();
+</script>
+</body>
+</html>

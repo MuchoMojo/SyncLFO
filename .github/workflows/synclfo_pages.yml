@@ -1,0 +1,76 @@
+name: SyncLFO web editor (GitHub Pages)
+
+# Builds the SyncLFO .hex files and publishes them, with the scale editor and
+# uploader in docs/synclfo, on GitHub Pages. The page's "latest firmware" button
+# loads firmware/SyncLFO.<board>.hex from this site.
+# One-time setup in the repository: Settings > Pages > Source: GitHub Actions.
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'Firmware/SyncLFO/**'
+      - 'docs/synclfo/**'
+      - '.github/workflows/synclfo_pages.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: synclfo-pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Clone repo
+        uses: actions/checkout@v7
+
+      # same pinned toolchain as build_release.yml
+      - name: Setup Arduino CLI
+        uses: arduino/setup-arduino-cli@v2.1.0
+        with:
+          version: 1.6.0
+
+      - name: Install platforms
+        env:
+          LGT8FX_INDEX: https://raw.githubusercontent.com/dbuezas/lgt8fx/master/package_lgt8fx_index.json
+        run: |
+          arduino-cli core update-index --additional-urls "$LGT8FX_INDEX"
+          arduino-cli core install arduino:avr@1.8.8
+          arduino-cli core install lgt8fx:avr@2.0.7 --additional-urls "$LGT8FX_INDEX"
+
+      - name: Build the three boards
+        working-directory: ./Firmware
+        run: |
+          mkdir -p ../_site/firmware
+          cp -r ../docs/synclfo/. ../_site/
+          build() {   # build <fqbn> <boardpath>
+            arduino-cli compile -b "$1" SyncLFO --output-dir "./build/$2"
+            cp "./build/$2/SyncLFO.ino.hex" "../_site/firmware/SyncLFO.$2.hex"
+          }
+          build arduino:avr:nano nano
+          build arduino:avr:nano:cpu=atmega328old nanoOldBootloader
+          build lgt8fx:avr:328 lgt8f328p
+          echo "${GITHUB_SHA::7} ($(date -u +%Y-%m-%d))" > ../_site/firmware/version.txt
+
+      - uses: actions/upload-pages-artifact@v5
+        with:
+          path: ./_site
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v5
