@@ -29,9 +29,11 @@
 
   random / MELODY (looping S&H, Turing style)
   -------------------------------------------
-  * 16 note slots played as a loop. Clock on CLK IN: one step per rising
-    edge, FREQ = loop length 2 3 4 5 6 8 10 12. No clock: FREQ = rate, loop
-    length TM_DEFAULT_LEN. Slots beyond the current length keep their notes,
+  * 16 note slots played as a loop. AMP = loop length 1 2 4 8 12 16
+    (fork; the original used FREQ for this). Clock on CLK IN: FREQ is the same
+    clock multiplier / divider as in the LFO modes, one step per clock at x1,
+    N steps per clock at xN, one step every N clocks at /N. No clock: FREQ =
+    rate. Slots beyond the current length keep their notes,
     so lengthening brings them back - the loop never runs dry.
   * SELF-MOD: fully CCW locked, the loop repeats for ever. Opening it lets
     single new notes sprinkle in, sparsely at first (square law), until at
@@ -39,11 +41,12 @@
     inverted, again with fewer and fewer new notes, until fully CW it is
     locked at double length (loop + its mirror). A change is always one
     note, never a cascade, and the loop can never run empty.
-  * random: AMP = level, raw 8-bit S&H out.
-  * MELODY: the byte is quantized to a scale and sent out as 1 V/oct.
-    AMP = range (CCW root only, CW MELODY_OCTAVES octaves). Scale via
+  * random: raw 8-bit S&H, spread over the range (0 V .. range).
+  * MELODY: the byte is quantized to a scale and sent out as 1 V/oct, over
+    the range: root .. MELODY_RANGE semitones (2 = a whole tone, 12 = an
+    octave, 24 = two octaves ...). Scale via
     MELODY_SCALE (pentatonic minor active, others in MELODY_CFG). The scales,
-    the active one and the octaves can also be changed without compiling,
+    the active one and the range can also be changed without compiling,
     in the browser editor/uploader (docs/synclfo/index.html).
 
   Output / calibration
@@ -61,8 +64,8 @@
   --------
     D3   CLK IN     rising edge, 0/5 V
     D10  OUT        OC1B, fast PWM
-    A0   AMP        level | range (MELODY)
-    A1   FREQ       rate | mult/div (LFO + clock) | length (random/MELODY + clock)
+    A0   AMP        level (LFO) | loop length (random/MELODY)
+    A1   FREQ       rate | clock mult/div (with a clock, every mode)
     A3   WAVE
     A5   SELF-MOD   self modulation (LFO) | Turing probability (random/MELODY)
 
@@ -105,7 +108,7 @@
 #define SCALE_OCT_FIFTHS   8
 
 #define MELODY_SCALE       SCALE_PENT_MINOR   // <- swap here
-#define MELODY_OCTAVES     2                  // range with AMP fully CW
+#define MELODY_RANGE       24                 // random/MELODY range in semitones, 1..96 (24 = 2 octaves)
 #if MCU_IS_LGT                                // measured OUT 1 per board: WAVE steady + AMP fully CW,
   #define CAL_FULL_SCALE_MV  9750UL           // and any LFO wave + AMP fully CCW
   #define CAL_ZERO_MV        10UL
@@ -117,20 +120,20 @@
 
 // The scales live in one flash block that starts with a fixed marker, so the
 // web editor (docs/synclfo) can find it in the .hex, change the scales, the
-// active one and the octave range, and flash the result - no compiler needed.
-// Keep the layout: marker, scale, octaves, len[9], steps[9][12].
+// active one and the range, and flash the result - no compiler needed.
+// Keep the layout: marker, scale, range, len[9], steps[9][12].
 #define SCALES 9
 struct MelodyCfg {
-  char    magic[12];                           // "SYNCLFO-SCL1", the editor searches for it
+  char    magic[12];                           // "SYNCLFO-SCL2", the editor searches for it
   uint8_t scale;                               // active scale 0..8
-  uint8_t octaves;                             // range with AMP fully CW, 1..8
+  uint8_t range;                               // random/MELODY range in semitones, 1..96
   uint8_t len[SCALES];                         // notes per octave of each scale, 1..12
   uint8_t steps[SCALES][12];                   // semitones above the root, ascending, first = 0
 };
 static const MelodyCfg MELODY_CFG PROGMEM = {
-  { 'S','Y','N','C','L','F','O','-','S','C','L','1' },
+  { 'S','Y','N','C','L','F','O','-','S','C','L','2' },
   MELODY_SCALE,
-  MELODY_OCTAVES,
+  MELODY_RANGE,
   { 5, 5, 7, 7, 7, 6, 6, 12, 2 },
   {
   { 0, 3, 5, 7, 10 },                          // pentatonic minor
@@ -154,9 +157,9 @@ static uint8_t cfg_len(uint8_t s) {
   uint8_t l = pgm_read_byte(&MELODY_CFG.len[s]);
   return (l >= 1 && l <= 12) ? l : 1;
 }
-static uint8_t cfg_octaves() {
-  uint8_t o = pgm_read_byte(&MELODY_CFG.octaves);
-  return o < 1 ? 1 : (o > 8 ? 8 : o);
+static uint8_t cfg_range() {
+  uint8_t r = pgm_read_byte(&MELODY_CFG.range);
+  return r < 1 ? 1 : (r > 96 ? 96 : r);
 }
 
 // ---------------------------------------------------------------- tuning
@@ -175,7 +178,6 @@ static uint8_t cfg_octaves() {
 #define CLK_MIN_CYCLE      50               // fastest clocked LFO cycle in ticks (2.5 ms = 400 Hz, 50 points per cycle)
 #define RATIO_HYST         8                // FREQ must pass a mult/div zone edge by this much to switch
 #define TM_STAGES          16               // note slots (>= longest loop)
-#define TM_DEFAULT_LEN     8                // loop length with the internal clock
 #define TM_LOCK_CCW        30               // SELF-MOD <= this  -> locked
 #define TM_LOCK_CW         993              // SELF-MOD >= this  -> locked, double length
 
@@ -189,7 +191,8 @@ enum Wave : uint8_t { W_SAW_UP = 0, W_SAW_DOWN, W_SINE, W_TRI, W_SQUARE, W_RANDO
 
 // the 7 pot zones of the WAVE and SELF-MOD knobs (HAGIWO's thresholds), CCW -> CW
 static const uint8_t ZONE_TO_WAVE[7] = { W_STEADY, W_SAW_UP, W_SAW_DOWN, W_SINE, W_TRI, W_SQUARE, W_RANDOM };
-static const uint8_t TM_LENGTHS[8]   = { 2, 3, 4, 5, 6, 8, 10, 12 };   // FREQ knob zones when clocked
+#define LEN_ZONES 6
+static const uint8_t TM_LENGTHS[LEN_ZONES] = { 1, 2, 4, 8, 12, 16 };   // AMP knob zones (random/MELODY)
 
 // CLOCK MULT/DIV: the 9 FREQ zones in LFO mode with a clock, CCW -> CW
 //                                     /64 /32 /16 /8 /4 /3 /2 x1 x2 x3 x4 x8 x16 x32 x64
@@ -261,7 +264,8 @@ const uint16_t SINE[TABLE_LEN] PROGMEM = {
 volatile uint8_t  wave          = W_SAW_UP;
 volatile uint32_t cycle_ticks   = TABLE_LEN;      // timer ticks per LFO cycle (>= TABLE_LEN, >= CLK_MIN_CYCLE when clocked)
 volatile uint32_t clk_period    = 0;              // measured clock period in ticks, 0 = not known yet
-volatile uint8_t  clk_div       = 1;              // LFO hard-syncs on every clk_div-th edge
+volatile uint8_t  clk_div       = 1;              // hard sync / sequencer step on every clk_div-th edge
+volatile uint8_t  clk_mul       = 1;              // sequencer steps per synced clock (x1..x64)
 volatile uint8_t  step_whole    = 0;              // TABLE_LEN / cycle_ticks, whole part (0 at 20 Hz and slower)
 volatile uint16_t step_rem      = TABLE_LEN;      // ... and remainder
 volatile int16_t  lg_count      = 0;              // HAGIWO's `count`  (goes negative on purpose)
@@ -269,7 +273,7 @@ volatile int16_t  lg_phase      = 0;              // HAGIWO's `phase`  = PHASE k
 volatile uint16_t am_depth      = 1000;           // SELF_MOD_AM: amplitude factor 0..1000
 volatile uint16_t tm_prob       = 0;              // 0..1024, chance that the returning note is replaced by a new one
 volatile bool     tm_invert     = false;          // CW side: the returning note comes back mirrored (255 - v)
-volatile uint8_t  tm_len        = TM_DEFAULT_LEN;
+volatile uint8_t  tm_len        = 8;
 volatile uint8_t  tm_byte       = 0;              // the current note value 0..255
 volatile uint16_t level         = 0;              // output before AMP: 0..1000, more on table overruns
 volatile bool     clock_present = false;
@@ -277,6 +281,8 @@ volatile bool     clock_present = false;
 // ------------------------------------------------------ ISR-only state
 static uint32_t acc         = 0;                  // fractional step accumulator
 static uint8_t  sh_div      = 0;
+static uint16_t tm_acc      = 0;                  // clocked sequencer: table steps since its last step
+static uint8_t  tm_sub      = 0;                  // clocked sequencer: extra steps since the synced edge
 static uint32_t since_clk   = EXT_CLOCK_TIMEOUT;
 static uint32_t period_last = 0;
 static uint8_t  clk_edges   = 0;                  // edges since the clock appeared, saturates at 3
@@ -406,15 +412,16 @@ ISR(TIMER2_COMPA_vect) {
     since_clk = 0;
     // loop() turns clk_period into cycle_ticks (period / ratio): a division is too slow for here
 
-    if (turing) {                                 // sample (S&H, melody) on every edge
-      acc = 0;
-      sh_div = 0;
-      turing_step();
-    } else if (div_count == 0 || div_count >= clk_div) {
-      // hard sync (LFO: HAGIWO's count = 0), with /N only on every Nth edge
+    if (div_count == 0 || div_count >= clk_div) {
+      // hard sync, with /N only on every Nth edge:
+      // LFO: HAGIWO's count = 0 | random/MELODY: one sequencer step
       div_count = 0;
       acc = 0;
       lg_count = 0;
+      sh_div = 0;
+      tm_acc = 0;
+      tm_sub = 0;
+      if (turing) turing_step();
     }
     if (++div_count >= clk_div) div_count = 0;
   }
@@ -432,9 +439,19 @@ ISR(TIMER2_COMPA_vect) {
   }
   if (n) {
     if (turing) {
-      if (!clock_present && ++sh_div >= SH_INTERNAL_DIV) {
-        sh_div = 0;
-        turing_step();
+      if (!clock_present) {                       // internal S&H clock
+        if (++sh_div >= SH_INTERNAL_DIV) {
+          sh_div = 0;
+          turing_step();
+        }
+      } else {
+        // xN: the N-1 steps between two clock edges, one per cycle_ticks (= period / N).
+        // Capped at N-1, so a late or early edge never gives a double step.
+        tm_acc += n;
+        if (tm_acc >= TABLE_LEN) {
+          tm_acc -= TABLE_LEN;
+          if ((uint8_t)(tm_sub + 1) < clk_mul) { tm_sub++; turing_step(); }
+        }
       }
     } else {
       // HAGIWO:  count++;  if (count + phase >= 1000) count -= 1000;  duty = table[count + phase]
@@ -469,35 +486,53 @@ static uint32_t internal_cycle_ticks(uint16_t a) {
   return ticks_per_step * TABLE_LEN;
 }
 
-// FREQ knob -> CLOCK MULT/DIV zone 0..14, with hysteresis so a knob resting on a
-// zone edge cannot flip the ratio back and forth.
-static uint8_t ratio_zone(uint16_t a) {
-  static uint8_t z = RATIO_ZONES / 2;                         // x1
-  uint8_t raw = ((uint32_t)a * RATIO_ZONES) >> 10;            // 0..RATIO_ZONES-1
-  if (raw != z) {
-    uint16_t lo = ((uint32_t)z * 1024UL) / RATIO_ZONES;       // current zone's edges
-    uint16_t hi = ((uint32_t)(z + 1) * 1024UL) / RATIO_ZONES;
-    if (a + RATIO_HYST < lo || a >= hi + RATIO_HYST) z = raw;
+// knob -> zone 0..zones-1, with hysteresis so a knob resting on a zone edge cannot
+// flip back and forth. *z keeps the current zone.
+static uint8_t knob_zone(uint16_t a, uint8_t zones, uint8_t *z) {
+  uint8_t raw = ((uint32_t)a * zones) >> 10;
+  if (raw != *z) {
+    uint16_t lo = ((uint32_t)*z * 1024UL) / zones;            // current zone's edges
+    uint16_t hi = ((uint32_t)(*z + 1) * 1024UL) / zones;
+    if (a + RATIO_HYST < lo || a >= hi + RATIO_HYST) *z = raw;
   }
-  return z;
+  return *z;
+}
+static uint8_t ratio_z = RATIO_ZONES / 2;                       // FREQ: x1 at start
+static uint8_t len_z   = 3;                                     // AMP: length 8 at start
+static uint8_t ratio_zone(uint16_t a) { return knob_zone(a, RATIO_ZONES, &ratio_z); }
+
+// semitones above 0 V -> PWM compare value
+static uint16_t semis_ocr(uint8_t semis) {
+  // OCR 0..TOP spans CAL_ZERO_MV..CAL_FULL_SCALE_MV, a semitone is 1000/12 mV of it
+  uint32_t den = 12UL * (CAL_FULL_SCALE_MV - CAL_ZERO_MV);
+  uint32_t ocr = ((uint32_t)semis * PWM_TOP * 1000UL + den / 2) / den;       // rounded to the PWM grid
+  return ocr > PWM_TOP ? PWM_TOP : (uint16_t)ocr;
+}
+
+// semitones of scale degree d (0 = root), the scale repeating every octave
+static uint8_t degree_semis(uint8_t sc, uint8_t len, uint8_t d) {
+  uint8_t step = pgm_read_byte(&MELODY_CFG.steps[sc][d % len]);
+  return 12 * (d / len) + (step > 11 ? 11 : step);
+}
+
+// number of scale degrees from the root up to cfg_range() semitones, set once in setup()
+static uint8_t mel_degrees = 1;
+static void count_degrees() {
+  uint8_t sc = cfg_scale(), len = cfg_len(sc), range = cfg_range(), d = 1;
+  while (d < 255 && degree_semis(sc, len, d) <= range) d++;
+  mel_degrees = d;
 }
 
 // Turing byte -> PWM compare value of a 1 V/oct note.
-// range = number of reachable scale degrees (1 = root only). The byte is scaled
-// to 0..range-1 like the attenuator in front of a hardware quantizer, then the
+// degrees = number of reachable scale degrees (1 = root only). The byte is scaled
+// to 0..degrees-1 like the attenuator in front of a hardware quantizer, then the
 // degree is looked up in the scale and converted with the measured full scale.
-static uint16_t melody_ocr(uint8_t b, uint8_t range) {
+// Fast PWM duty is (OCR+1)/(TOP+1): every note sits one step (5 mV at 10 V) above
+// the grid - a constant offset the VCO tune knob absorbs, intervals stay exact.
+static uint16_t melody_ocr(uint8_t b, uint8_t degrees) {
   uint8_t sc     = cfg_scale();
-  uint8_t len    = cfg_len(sc);
-  uint8_t degree = ((uint16_t)b * range) >> 8;
-  uint8_t step   = pgm_read_byte(&MELODY_CFG.steps[sc][degree % len]);
-  uint8_t semis  = 12 * (degree / len) + (step > 11 ? 11 : step);
-  // OCR 0..TOP spans CAL_ZERO_MV..CAL_FULL_SCALE_MV, a semitone is 1000/12 mV of it
-  uint32_t den   = 12UL * (CAL_FULL_SCALE_MV - CAL_ZERO_MV);
-  uint32_t ocr   = ((uint32_t)semis * PWM_TOP * 1000UL + den / 2) / den;     // rounded to the PWM grid
-  // fast PWM duty is (OCR+1)/(TOP+1): every note sits one step (5 mV at 10 V) above
-  // the grid - a constant offset the VCO tune knob absorbs, intervals stay exact
-  return ocr > PWM_TOP ? PWM_TOP : (uint16_t)ocr;
+  uint8_t degree = ((uint16_t)b * degrees) >> 8;
+  return semis_ocr(degree_semis(sc, cfg_len(sc), degree));
 }
 
 void setup() {
@@ -527,6 +562,7 @@ void setup() {
   for (uint8_t i = 0; i < TM_STAGES; i++) tm_seq[i] = xorshift32() & 0xFF;   // start with a random loop
   tm_pos  = 0;
   tm_byte = tm_seq[0];
+  count_degrees();
 
   // Timer2: CTC, /8, 20 kHz -> ISR every 50 us
   TCCR2A = _BV(WGM21);
@@ -549,11 +585,13 @@ void loop() {
 
   uint32_t new_cycle = internal_cycle_ticks(a_freq);   // without a clock
   uint8_t  new_div   = 1;
-  if (ext && !turing) {                                 // CLOCK MULT/DIV: cycle = clock period * div / mul
+  uint8_t  new_mul   = 1;
+  if (ext) {                                            // CLOCK MULT/DIV: cycle = clock period * div / mul
     uint8_t z = ratio_zone(a_freq);
     uint32_t per;
     noInterrupts(); per = clk_period; interrupts();
     new_div = RATIO_DIV[z];
+    new_mul = RATIO_MUL[z];
     if (per) {
       new_cycle = per * RATIO_DIV[z] / RATIO_MUL[z];
       if (new_cycle < CLK_MIN_CYCLE) new_cycle = CLK_MIN_CYCLE;
@@ -563,7 +601,7 @@ void loop() {
   }
   uint16_t new_prob  = 0;
   bool     new_invert = false;
-  uint8_t  new_len   = TM_DEFAULT_LEN;
+  uint8_t  new_len   = TM_LENGTHS[knob_zone(a_amp, LEN_ZONES, &len_z)];   // AMP = loop length
   uint16_t new_phase = 0;
   uint16_t new_am    = 1000;
   bool     set_phase = false;
@@ -577,7 +615,6 @@ void loop() {
     else if (a_mod >= TM_LOCK_CW)  { new_prob = 0; new_invert = true;  }
     else if (a_mod < 512) { t = (uint32_t)(a_mod - TM_LOCK_CCW) * 1024UL / (512 - TM_LOCK_CCW); new_prob = (t * t) >> 10; new_invert = false; }
     else                  { t = (uint32_t)(TM_LOCK_CW - a_mod)  * 1024UL / (TM_LOCK_CW - 512);  new_prob = (t * t) >> 10; new_invert = true;  }
-    if (ext) new_len = TM_LENGTHS[a_freq >> 7];          // FREQ = loop length when clocked
   } else {
     // HAGIWO's loop:  phase = 0 (his PHASE knob is the mult/div here);  phase += modtable[count]
     bool refresh = true;
@@ -615,12 +652,13 @@ void loop() {
   uint16_t lvl; uint8_t byte;
   noInterrupts();
   wave = w;
-  if (!ext || (!turing && new_cycle)) {           // clocked: period / ratio, set above
+  if (!ext || new_cycle) {                        // clocked: period / ratio, set above
     cycle_ticks = new_cycle;
     step_whole  = new_whole;
     step_rem    = new_rem;
   }
   clk_div   = new_div;
+  clk_mul   = new_mul;
   if (set_phase) { lg_phase = (int16_t)new_phase; am_depth = new_am; }
   tm_prob   = new_prob;
   tm_invert = new_invert;
@@ -629,12 +667,10 @@ void loop() {
   byte      = tm_byte;
   interrupts();
 
-  uint8_t range = 0;
   if (w == W_MELODY) {
-    // AMP = range: 1 (root only) .. cfg_octaves() octaves of the scale, octave note included
-    uint8_t len = cfg_len(cfg_scale());
-    range = 1 + ((uint32_t)a_amp * (cfg_octaves() * len + 1)) / 1024;
-    OCR1B = melody_ocr(byte, range);
+    OCR1B = melody_ocr(byte, mel_degrees);
+  } else if (w == W_RANDOM) {
+    OCR1B = (uint16_t)(((uint32_t)byte * semis_ocr(cfg_range()) + 127) / 255);   // 0 V .. range
   } else {
     // AMP scales the level. lvl can exceed 1000 on the self-mod's table overruns -
     // the original then ran past its PWM top and pinned the output high, same here.
