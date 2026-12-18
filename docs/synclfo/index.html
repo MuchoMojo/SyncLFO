@@ -74,7 +74,7 @@
 
   <section>
     <h2>2 · Scale</h2>
-    <p class="hint" style="margin-top:0">Il firmware contiene 9 slot di scala. Il pallino sceglie la scala che il modo MELODY usa; clicca uno slot per modificarne le note.</p>
+    <p class="hint" style="margin-top:0">Il firmware contiene 9 slot di scala. Il pallino sceglie la scala che il modo MELODY usa; clicca uno slot per modificarne le note. Sul modulo, in random e MELODY, AMP sceglie la lunghezza del loop (1, 2, 4, 8, 12, 16 passi) e FREQ con il clock fa da moltiplicatore/divisore; l'estensione delle note si imposta qui.</p>
     <div class="slots" id="slots"></div>
     <div class="row">
       <strong id="editTitle">Slot</strong>
@@ -82,9 +82,9 @@
     </div>
     <div class="keys" id="keys"></div>
     <div class="row">
-      <label for="octaves">Estensione con AMP tutto a destra</label>
-      <select id="octaves"></select>
-      <span class="hint" style="margin:0">ottave</span>
+      <label for="range">Estensione (MELODY e random)</label>
+      <select id="range"></select>
+      <span class="hint" style="margin:0" id="rangeInfo"></span>
     </div>
     <div class="row" style="margin-top:16px">
       <button id="resetAll">Ripristina le scale di fabbrica</button>
@@ -107,7 +107,15 @@
 <script>
 "use strict";
 // ---------------------------------------------------------------- constants
-const MAGIC = "SYNCLFO-SCL1";      // must match MelodyCfg.magic in SyncLFO.ino
+const MAGIC = "SYNCLFO-SCL2";      // must match MelodyCfg.magic in SyncLFO.ino
+const MAGIC_V1 = "SYNCLFO-SCL1";   // older firmware: the byte after the scale is octaves, not semitones
+const RANGES = [[1, "1 semitono"], [2, "2 semitoni (un tono)"], [3, "3 semitoni (terza minore)"],
+  [4, "4 semitoni (terza maggiore)"], [5, "5 semitoni (quarta)"], [6, "6 semitoni (tritono)"],
+  [7, "7 semitoni (quinta)"], [8, "8 semitoni (sesta minore)"], [9, "9 semitoni (sesta maggiore)"],
+  [10, "10 semitoni (settima minore)"], [11, "11 semitoni (settima maggiore)"], [12, "1 ottava"],
+  [15, "1 ottava + terza minore"], [16, "1 ottava + terza maggiore"], [19, "1 ottava + quinta"],
+  [24, "2 ottave"], [31, "2 ottave + quinta"], [36, "3 ottave"], [48, "4 ottave"], [60, "5 ottave"],
+  [72, "6 ottave"], [84, "7 ottave"], [96, "8 ottave"]];
 const SLOTS = 9;
 const NOTE_NAMES = ["C", "C♯", "D", "D♯", "E", "F", "F♯", "G", "G♯", "A", "A♯", "B"];
 const IV_NAMES = ["1", "♭2", "2", "♭3", "3", "4", "♭5", "5", "♭6", "6", "♭7", "7"];
@@ -141,11 +149,18 @@ const BAUD = { nano: 115200, nanoOldBootloader: 57600, lgt8f328p: 57600 };
 
 // ---------------------------------------------------------------- state
 let fw = null;          // { mem: Uint8Array(32768), used: [[addr,len],...], top, cfgAt, name }
-let cfg = defaultCfg(); // { scale, octaves, slots: [[semitones...] x9], names: [...] }
+let cfg = defaultCfg(); // { scale, range (semitones), slots: [[semitones...] x9], names: [...] }
 let editing = 0;
 
+// settings saved by an older version of this page had octaves instead of range
+function migrate(c) {
+  if (c.range === undefined) c.range = (c.octaves || 2) * 12;
+  delete c.octaves;
+  return c;
+}
+
 function defaultCfg() {
-  return { scale: 0, octaves: 2, slots: FACTORY.map(f => f[1].slice()), names: FACTORY.map(f => f[0]) };
+  return { scale: 0, range: 24, slots: FACTORY.map(f => f[1].slice()), names: FACTORY.map(f => f[0]) };
 }
 
 // ---------------------------------------------------------------- UI helpers
@@ -191,7 +206,18 @@ function render() {
     if (s !== 0) k.addEventListener("click", () => toggle(s));
     keys.appendChild(k);
   }
-  $("octaves").value = cfg.octaves;
+  if (![...$("range").options].some(o => +o.value === cfg.range)) {
+    $("range").add(new Option(cfg.range + " semitoni", String(cfg.range)));
+  }
+  $("range").value = cfg.range;
+  const notes = cfg.slots[cfg.scale];
+  let count = 0;
+  for (let d = 0; ; d++) {
+    const st = 12 * Math.floor(d / notes.length) + notes[d % notes.length];
+    if (st > cfg.range) break;
+    count++;
+  }
+  $("rangeInfo").textContent = `con la scala attiva: ${count} ${count === 1 ? "nota" : "note"}`;
   $("downloadHex").disabled = !fw;
   $("flash").disabled = !fw || !("serial" in navigator);
 }
@@ -248,8 +274,8 @@ function buildHex(mem, used) {
   return out + ":00000001FF\n";
 }
 
-function findMagic(mem, top) {
-  const m = [...MAGIC].map(c => c.charCodeAt(0));
+function findMagic(mem, top, magic = MAGIC) {
+  const m = [...magic].map(c => c.charCodeAt(0));
   outer: for (let i = 0; i + m.length <= top; i++) {
     for (let j = 0; j < m.length; j++) if (mem[i + j] !== m[j]) continue outer;
     return i;
@@ -257,10 +283,10 @@ function findMagic(mem, top) {
   return -1;
 }
 
-// layout after the marker: scale, octaves, len[9], steps[9][12]
+// layout after the marker: scale, range (v2: semitones, v1: octaves), len[9], steps[9][12]
 function readCfg(mem, at) {
   const p = at + MAGIC.length;
-  const c = { scale: mem[p], octaves: mem[p + 1], slots: [], names: [] };
+  const c = { scale: mem[p], range: fw && fw.v1 ? mem[p + 1] * 12 : mem[p + 1], slots: [], names: [] };
   for (let i = 0; i < SLOTS; i++) {
     const len = mem[p + 2 + i];
     const notes = [...mem.slice(p + 11 + i * 12, p + 11 + i * 12 + len)];
@@ -273,7 +299,7 @@ function readCfg(mem, at) {
 function writeCfg(mem, at, c) {
   const p = at + MAGIC.length;
   mem[p] = c.scale;
-  mem[p + 1] = c.octaves;
+  mem[p + 1] = fw && fw.v1 ? Math.min(8, Math.max(1, Math.round(c.range / 12))) : c.range;
   c.slots.forEach((notes, i) => {
     mem[p + 2 + i] = notes.length;
     for (let k = 0; k < 12; k++) mem[p + 11 + i * 12 + k] = k < notes.length ? notes[k] : 0;
@@ -288,13 +314,14 @@ function patchedMem() {
 
 function loadFirmware(text, name) {
   const h = parseHex(text);
-  const at = findMagic(h.mem, h.top);
+  let at = findMagic(h.mem, h.top), v1 = false;
+  if (at < 0) { at = findMagic(h.mem, h.top, MAGIC_V1); v1 = at >= 0; }
   if (at < 0) throw new Error("questo .hex non contiene il blocco scale (serve un firmware SyncLFO con scale modificabili)");
-  fw = { ...h, cfgAt: at, name };
+  fw = { ...h, cfgAt: at, name, v1 };
   const inFw = readCfg(h.mem, at);
   const saved = localStorage.getItem("synclfo-cfg");
   if (saved) {
-    cfg = JSON.parse(saved);
+    cfg = migrate(JSON.parse(saved));
     $("fwInfo").innerHTML = "";
     $("fwInfo").append(`Caricato ${name} (${h.top} byte). Uso le scale che avevi modificato in questa pagina. `);
     const b = document.createElement("button");
@@ -305,6 +332,7 @@ function loadFirmware(text, name) {
     cfg = inFw;
     $("fwInfo").textContent = `Caricato ${name} (${h.top} byte).`;
   }
+  if (v1) $("fwInfo").append(" Firmware vecchio: l'estensione si arrotonda a ottave intere.");
   render();
 }
 
@@ -430,9 +458,9 @@ async function flash() {
 }
 
 // ---------------------------------------------------------------- wiring
-for (let o = 1; o <= 8; o++) $("octaves").add(new Option(String(o), String(o)));
+RANGES.forEach(([st, label]) => $("range").add(new Option(label, String(st))));
 PRESETS.forEach((p, i) => $("preset").add(new Option(p[0], String(i))));
-$("octaves").onchange = e => { cfg.octaves = +e.target.value; changed(); };
+$("range").onchange = e => { cfg.range = +e.target.value; changed(); };
 $("preset").onchange = e => {
   if (e.target.value === "") return;
   const p = PRESETS[+e.target.value];
@@ -472,7 +500,7 @@ if (!("serial" in navigator)) {
   $("serialHint").innerHTML = '<span class="warn">Questo browser non supporta Web Serial: usa Chrome o Edge su computer, oppure scarica il .hex e caricalo con avrdude.</span>';
 }
 const saved = localStorage.getItem("synclfo-cfg");
-if (saved) try { cfg = JSON.parse(saved); } catch (e) {}
+if (saved) try { cfg = migrate(JSON.parse(saved)); } catch (e) {}
 render();
 </script>
 </body>
