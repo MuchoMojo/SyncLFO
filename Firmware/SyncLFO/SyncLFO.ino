@@ -41,7 +41,9 @@
   * random: AMP = level, raw 8-bit S&H out.
   * MELODY: the byte is quantized to a scale and sent out as 1 V/oct.
     AMP = range (CCW root only, CW MELODY_OCTAVES octaves). Scale via
-    MELODY_SCALE (pentatonic minor active, others in SCALE_STEPS).
+    MELODY_SCALE (pentatonic minor active, others in MELODY_CFG). The scales,
+    the active one and the octaves can also be changed without compiling,
+    in the browser editor/uploader (docs/synclfo/index.html).
 
   Output / calibration
   --------------------
@@ -112,8 +114,24 @@
 #endif
 #define MELODY_ZONE        981                // WAVE >= this -> MELODY, 939..980 stays raw random
 
-static const uint8_t SCALE_LEN[9] PROGMEM = { 5, 5, 7, 7, 7, 6, 6, 12, 2 };
-static const uint8_t SCALE_STEPS[9][12] PROGMEM = {
+// The scales live in one flash block that starts with a fixed marker, so the
+// web editor (docs/synclfo) can find it in the .hex, change the scales, the
+// active one and the octave range, and flash the result - no compiler needed.
+// Keep the layout: marker, scale, octaves, len[9], steps[9][12].
+#define SCALES 9
+struct MelodyCfg {
+  char    magic[12];                           // "SYNCLFO-SCL1", the editor searches for it
+  uint8_t scale;                               // active scale 0..8
+  uint8_t octaves;                             // range with AMP fully CW, 1..8
+  uint8_t len[SCALES];                         // notes per octave of each scale, 1..12
+  uint8_t steps[SCALES][12];                   // semitones above the root, ascending, first = 0
+};
+static const MelodyCfg MELODY_CFG PROGMEM = {
+  { 'S','Y','N','C','L','F','O','-','S','C','L','1' },
+  MELODY_SCALE,
+  MELODY_OCTAVES,
+  { 5, 5, 7, 7, 7, 6, 6, 12, 2 },
+  {
   { 0, 3, 5, 7, 10 },                          // pentatonic minor
   { 0, 2, 4, 7, 9 },                           // pentatonic major
   { 0, 2, 4, 5, 7, 9, 11 },                    // major
@@ -123,7 +141,22 @@ static const uint8_t SCALE_STEPS[9][12] PROGMEM = {
   { 0, 2, 4, 6, 8, 10 },                       // whole tone
   { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11 },    // chromatic
   { 0, 7 },                                    // octaves + fifths
+  }
 };
+
+// active scale and its length, read from the (possibly edited) block, sanitised
+static uint8_t cfg_scale() {
+  uint8_t s = pgm_read_byte(&MELODY_CFG.scale);
+  return s < SCALES ? s : 0;
+}
+static uint8_t cfg_len(uint8_t s) {
+  uint8_t l = pgm_read_byte(&MELODY_CFG.len[s]);
+  return (l >= 1 && l <= 12) ? l : 1;
+}
+static uint8_t cfg_octaves() {
+  uint8_t o = pgm_read_byte(&MELODY_CFG.octaves);
+  return o < 1 ? 1 : (o > 8 ? 8 : o);
+}
 
 // ---------------------------------------------------------------- tuning
 #define PWM_STEPS_CFG      2000UL           // PWM levels; PWM frequency = F_CPU / steps:
@@ -445,9 +478,11 @@ static uint8_t ratio_zone(uint16_t a) {
 // to 0..range-1 like the attenuator in front of a hardware quantizer, then the
 // degree is looked up in the scale and converted with the measured full scale.
 static uint16_t melody_ocr(uint8_t b, uint8_t range) {
-  uint8_t len    = pgm_read_byte(&SCALE_LEN[MELODY_SCALE]);
+  uint8_t sc     = cfg_scale();
+  uint8_t len    = cfg_len(sc);
   uint8_t degree = ((uint16_t)b * range) >> 8;
-  uint8_t semis  = 12 * (degree / len) + pgm_read_byte(&SCALE_STEPS[MELODY_SCALE][degree % len]);
+  uint8_t step   = pgm_read_byte(&MELODY_CFG.steps[sc][degree % len]);
+  uint8_t semis  = 12 * (degree / len) + (step > 11 ? 11 : step);
   // OCR 0..TOP spans CAL_ZERO_MV..CAL_FULL_SCALE_MV, a semitone is 1000/12 mV of it
   uint32_t den   = 12UL * (CAL_FULL_SCALE_MV - CAL_ZERO_MV);
   uint32_t ocr   = ((uint32_t)semis * PWM_TOP * 1000UL + den / 2) / den;     // rounded to the PWM grid
@@ -575,9 +610,9 @@ void loop() {
 
   uint8_t range = 0;
   if (w == W_MELODY) {
-    // AMP = range: 1 (root only) .. MELODY_OCTAVES octaves of the scale, octave note included
-    uint8_t len = pgm_read_byte(&SCALE_LEN[MELODY_SCALE]);
-    range = 1 + ((uint32_t)a_amp * (MELODY_OCTAVES * len + 1)) / 1024;
+    // AMP = range: 1 (root only) .. cfg_octaves() octaves of the scale, octave note included
+    uint8_t len = cfg_len(cfg_scale());
+    range = 1 + ((uint32_t)a_amp * (cfg_octaves() * len + 1)) / 1024;
     OCR1B = melody_ocr(byte, range);
   } else {
     // AMP scales the level. lvl can exceed 1000 on the self-mod's table overruns -
