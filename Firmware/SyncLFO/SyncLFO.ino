@@ -10,8 +10,12 @@
 
   LFO waves
   ---------
-  * FREQ = rate; with a clock on CLK IN the LFO hard-syncs to it and FREQ
-    becomes the PHASE knob (0..999), exactly as in HAGIWO's firmware.
+  * FREQ = rate. With a clock on CLK IN, FREQ becomes a clock multiplier /
+    divider (CLOCK MULT/DIV fork): fully CCW /8, then /4 /3 /2, x1 at 12
+    o'clock, then x2 x3 x4 and x8 fully CW. One LFO cycle lasts the measured
+    clock period / ratio. x1..x8 hard-sync on every clock edge; /N hard-syncs
+    on every Nth edge only. (HAGIWO's original used FREQ as a PHASE knob here.)
+    Faster than 20 Hz the wave skips table steps, up to TABLE_LEN/CLK_MIN_CYCLE.
   * SELF-MOD = HAGIWO's self modulation, reproduced bit for bit - including
     the way his code runs off the end of the wave tables. That overrun is
     what makes the shapes finely adjustable with PHASE and repetitive with
@@ -55,7 +59,7 @@
     D3   CLK IN     rising edge, 0/5 V
     D10  OUT        OC1B, fast PWM
     A0   AMP        level | range (MELODY)
-    A1   FREQ       rate | phase (LFO + clock) | length (random/MELODY + clock)
+    A1   FREQ       rate | mult/div (LFO + clock) | length (random/MELODY + clock)
     A3   WAVE
     A5   SELF-MOD   self modulation (LFO) | Turing probability (random/MELODY)
 
@@ -134,6 +138,8 @@ static const uint8_t SCALE_STEPS[9][12] PROGMEM = {
 #define SELF_MOD_UPDATE_MS 15               // self-mod refresh: 15 = HAGIWO's loop with his serial debug
                                             // print on (the code as received), 0 = every pass (~0.5 ms)
 #define SELF_MOD_AM        0                // 1 = the mod wave scales the AMPLITUDE instead of bending the phase
+#define CLK_MIN_CYCLE      125              // fastest clocked LFO cycle in ticks (6.25 ms = 160 Hz)
+#define RATIO_HYST         8                // FREQ must pass a mult/div zone edge by this much to switch
 #define TM_STAGES          16               // note slots (>= longest loop)
 #define TM_DEFAULT_LEN     8                // loop length with the internal clock
 #define TM_LOCK_CCW        30               // SELF-MOD <= this  -> locked
@@ -150,6 +156,12 @@ enum Wave : uint8_t { W_SAW_UP = 0, W_SAW_DOWN, W_SINE, W_TRI, W_SQUARE, W_RANDO
 // the 7 pot zones of the WAVE and SELF-MOD knobs (HAGIWO's thresholds), CCW -> CW
 static const uint8_t ZONE_TO_WAVE[7] = { W_STEADY, W_SAW_UP, W_SAW_DOWN, W_SINE, W_TRI, W_SQUARE, W_RANDOM };
 static const uint8_t TM_LENGTHS[8]   = { 2, 3, 4, 5, 6, 8, 10, 12 };   // FREQ knob zones when clocked
+
+// CLOCK MULT/DIV: the 9 FREQ zones in LFO mode with a clock, CCW -> CW
+//                                     /8 /4 /3 /2 x1 x2 x3 x4 x8
+#define RATIO_ZONES 9
+static const uint8_t RATIO_MUL[RATIO_ZONES] = { 1, 1, 1, 1, 1, 2, 3, 4, 8 };
+static const uint8_t RATIO_DIV[RATIO_ZONES] = { 8, 4, 3, 2, 1, 1, 1, 1, 1 };
 
 // HAGIWO's flash layout (avr-gcc 7.3, Arduino AVR core): the five 1000-word tables
 // sit back to back right after the vector table and the core's pin tables.
@@ -213,7 +225,9 @@ const uint16_t SINE[TABLE_LEN] PROGMEM = {
 
 // ------------------------------------------------- shared with the ISR
 volatile uint8_t  wave          = W_SAW_UP;
-volatile uint32_t cycle_ticks   = TABLE_LEN;      // timer ticks per LFO cycle (>= TABLE_LEN)
+volatile uint32_t cycle_ticks   = TABLE_LEN;      // timer ticks per LFO cycle (>= TABLE_LEN, >= CLK_MIN_CYCLE when clocked)
+volatile uint32_t clk_period    = 0;              // measured clock period in ticks, 0 = not known yet
+volatile uint8_t  clk_div       = 1;              // LFO hard-syncs on every clk_div-th edge
 volatile int16_t  lg_count      = 0;              // HAGIWO's `count`  (goes negative on purpose)
 volatile int16_t  lg_phase      = 0;              // HAGIWO's `phase`  = PHASE knob + self-mod read
 volatile uint16_t am_depth      = 1000;           // SELF_MOD_AM: amplitude factor 0..1000
@@ -230,6 +244,7 @@ static uint8_t  sh_div      = 0;
 static uint32_t since_clk   = EXT_CLOCK_TIMEOUT;
 static uint32_t period_last = 0;
 static uint8_t  clk_edges   = 0;                  // edges since the clock appeared, saturates at 3
+static uint8_t  div_count   = 0;                  // edges since the last hard sync (clock divider)
 static uint8_t  clk_hi_run  = 0;                  // consecutive high / low samples on CLK IN
 static uint8_t  clk_lo_run  = 0;
 static bool     clk_armed   = false;              // low long enough, next stable high is an edge
@@ -337,32 +352,43 @@ ISR(TIMER2_COMPA_vect) {
   } else if (clock_present) {                     // silent for 8 s -> internal clock again
     clock_present = false;
     clk_edges = 0;
+    clk_period = 0;
   }
 
   if (rising && since_clk >= CLK_REFRACTORY) {
     if (clk_edges < 3) clk_edges++;
-    if (clk_edges == 2) {                         // first full period
+    if (clk_edges == 1) {                         // clock just appeared: sync right away
+      div_count = 0;
+    } else if (clk_edges == 2) {                  // first full period
       period_last = since_clk;
-      cycle_ticks = period_last < TABLE_LEN ? TABLE_LEN : period_last;
-    } else if (clk_edges == 3) {                  // running: mean of the last two periods
-      uint32_t p = (period_last + since_clk) >> 1;
+      clk_period  = period_last;
+    } else {                                      // running: mean of the last two periods
+      clk_period  = (period_last + since_clk) >> 1;
       period_last = since_clk;
-      cycle_ticks = p < TABLE_LEN ? TABLE_LEN : p;
     }
     clock_present = true;
     since_clk = 0;
+    // loop() turns clk_period into cycle_ticks (period / ratio): a division is too slow for here
 
-    // hard sync (LFO: HAGIWO's count = 0) / sample (S&H, melody)
-    acc = 0;
-    sh_div = 0;
-    lg_count = 0;
-    if (turing) turing_step();
+    if (turing) {                                 // sample (S&H, melody) on every edge
+      acc = 0;
+      sh_div = 0;
+      turing_step();
+    } else if (div_count == 0 || div_count >= clk_div) {
+      // hard sync (LFO: HAGIWO's count = 0), with /N only on every Nth edge
+      div_count = 0;
+      acc = 0;
+      lg_count = 0;
+    }
+    if (++div_count >= clk_div) div_count = 0;
   }
 
   // ---- step clock: TABLE_LEN steps per cycle_ticks, fractional ----
   acc += TABLE_LEN;
   if (acc >= cycle_ticks) {
     acc -= cycle_ticks;
+    uint8_t n = 1;                                // table steps this tick: 1, more only when clocked faster than 20 Hz
+    while (acc >= cycle_ticks && n < TABLE_LEN / CLK_MIN_CYCLE) { acc -= cycle_ticks; n++; }
     if (turing) {
       if (!clock_present && ++sh_div >= SH_INTERNAL_DIV) {
         sh_div = 0;
@@ -370,7 +396,7 @@ ISR(TIMER2_COMPA_vect) {
       }
     } else {
       // HAGIWO:  count++;  if (count + phase >= 1000) count -= 1000;  duty = table[count + phase]
-      uint16_t c  = (uint16_t)lg_count + 1;
+      uint16_t c  = (uint16_t)lg_count + n;
       uint16_t ph = (uint16_t)lg_phase;
       if ((int16_t)(c + ph) >= 1000) c -= 1000;
       lg_count = (int16_t)c;
@@ -399,6 +425,19 @@ static uint8_t zone7(uint16_t a) {
 static uint32_t internal_cycle_ticks(uint16_t a) {
   uint32_t ticks_per_step = 1 + ((uint32_t)a * a * 7UL) / 10000UL;   // 1..733
   return ticks_per_step * TABLE_LEN;
+}
+
+// FREQ knob -> CLOCK MULT/DIV zone 0..8, with hysteresis so a knob resting on a
+// zone edge cannot flip the ratio back and forth.
+static uint8_t ratio_zone(uint16_t a) {
+  static uint8_t z = RATIO_ZONES / 2;                         // x1
+  uint8_t raw = ((uint32_t)a * RATIO_ZONES) >> 10;            // 0..8
+  if (raw != z) {
+    uint16_t lo = ((uint32_t)z * 1024UL) / RATIO_ZONES;       // current zone's edges
+    uint16_t hi = ((uint32_t)(z + 1) * 1024UL) / RATIO_ZONES;
+    if (a + RATIO_HYST < lo || a >= hi + RATIO_HYST) z = raw;
+  }
+  return z;
 }
 
 // Turing byte -> PWM compare value of a 1 V/oct note.
@@ -464,7 +503,20 @@ void loop() {
   bool    turing = is_turing(w);
   bool    ext    = clock_present;
 
-  uint32_t new_cycle = internal_cycle_ticks(a_freq);   // only applied without a clock
+  uint32_t new_cycle = internal_cycle_ticks(a_freq);   // without a clock
+  uint8_t  new_div   = 1;
+  if (ext && !turing) {                                 // CLOCK MULT/DIV: cycle = clock period * div / mul
+    uint8_t z = ratio_zone(a_freq);
+    uint32_t per;
+    noInterrupts(); per = clk_period; interrupts();
+    new_div = RATIO_DIV[z];
+    if (per) {
+      new_cycle = per * RATIO_DIV[z] / RATIO_MUL[z];
+      if (new_cycle < CLK_MIN_CYCLE) new_cycle = CLK_MIN_CYCLE;
+    } else {
+      new_cycle = 0;                                    // period not measured yet: keep the current one
+    }
+  }
   uint16_t new_prob  = 0;
   bool     new_invert = false;
   uint8_t  new_len   = TM_DEFAULT_LEN;
@@ -483,7 +535,7 @@ void loop() {
     else                  { t = (uint32_t)(TM_LOCK_CW - a_mod)  * 1024UL / (TM_LOCK_CW - 512);  new_prob = (t * t) >> 10; new_invert = true;  }
     if (ext) new_len = TM_LENGTHS[a_freq >> 7];          // FREQ = loop length when clocked
   } else {
-    // HAGIWO's loop:  phase = PHASE knob (clocked) or 0;  phase += modtable[count]
+    // HAGIWO's loop:  phase = 0 (his PHASE knob is the mult/div here);  phase += modtable[count]
     bool refresh = true;
 #if SELF_MOD_UPDATE_MS > 0
     static uint32_t last_phase_ms = 0;
@@ -492,7 +544,6 @@ void loop() {
 #endif
     if (refresh) {
       set_phase = true;
-      if (ext) new_phase = map(a_freq, 0, 1023, 0, TABLE_LEN - 1);
       uint8_t m = zone7(a_mod);                          // 0 off, 1 saw up .. 5 square, 6 random
       if (m) {
         int16_t c;
@@ -512,7 +563,8 @@ void loop() {
   uint16_t lvl; uint8_t byte;
   noInterrupts();
   wave = w;
-  if (!ext) cycle_ticks = new_cycle;              // when clocked the ISR owns cycle_ticks
+  if (!ext || (!turing && new_cycle)) cycle_ticks = new_cycle;   // clocked: period / ratio, set above
+  clk_div   = new_div;
   if (set_phase) { lg_phase = (int16_t)new_phase; am_depth = new_am; }
   tm_prob   = new_prob;
   tm_invert = new_invert;
